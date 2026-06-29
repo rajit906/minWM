@@ -148,8 +148,36 @@ def _sqrtm_psd(A: np.ndarray) -> np.ndarray:
     return (vecs * np.sqrt(vals)) @ vecs.T
 
 
-def frechet_distance(feats_ref: np.ndarray, feats_gen: np.ndarray) -> float:
-    """Fréchet distance between two Gaussian distributions fit to feature arrays."""
+def _pca_project(ref: np.ndarray, gen: np.ndarray, max_components: int = 64):
+    """
+    Project ref and gen into a lower-dimensional PCA space fitted on ref.
+
+    With N_ref ≈ 84 samples and D=400 features, the covariance is rank-deficient.
+    PCA reduces to k = min(N_ref - 1, N_gen - 1, D, max_components) components
+    so the covariance matrices in Fréchet distance are full-rank.
+    """
+    k = min(len(ref) - 1, len(gen) - 1, ref.shape[1], max_components)
+    if k <= 0:
+        return ref, gen
+    mu = ref.mean(axis=0)
+    ref_c = ref - mu
+    # Thin SVD on ref (rows = samples)
+    U, S, Vt = np.linalg.svd(ref_c, full_matrices=False)
+    components = Vt[:k]           # (k, D)
+    return (ref_c @ components.T), ((gen - mu) @ components.T)
+
+
+def frechet_distance(feats_ref: np.ndarray, feats_gen: np.ndarray,
+                     pca_components: int = 64) -> float:
+    """
+    Fréchet distance between two feature distributions.
+
+    Applies PCA first to avoid rank-deficient covariance matrices when
+    n_samples < n_features (typical for small eval sets with 400-d I3D features).
+    pca_components: max PCA dims; actual k = min(n_ref-1, n_gen-1, D, pca_components).
+    """
+    feats_ref, feats_gen = _pca_project(feats_ref, feats_gen, pca_components)
+
     mu_r, mu_g = feats_ref.mean(0), feats_gen.mean(0)
     sigma_r, sigma_g = _cov(feats_ref), _cov(feats_gen)
 
@@ -187,12 +215,14 @@ def eval_pair(ref_dir: str, gen_dir: str, i3d_ckpt: str, device: torch.device):
     feats_ref = extract_features(ref_vids, model, device)
     feats_gen = extract_features(gen_vids, model, device)
 
-    fvd = frechet_distance(feats_ref, feats_gen)
-    print(f"  FVD = {fvd:.2f}  (ref_n={len(ref_vids)}, gen_n={len(gen_vids)})")
+    k = min(len(ref_vids) - 1, len(gen_vids) - 1, feats_ref.shape[1], 64)
+    fvd = frechet_distance(feats_ref, feats_gen, pca_components=64)
+    print(f"  FVD = {fvd:.2f}  (ref_n={len(ref_vids)}, gen_n={len(gen_vids)}, pca_k={k})")
     return {
         "fvd": fvd,
         "n_ref": len(ref_vids),
         "n_gen": len(gen_vids),
+        "pca_k": k,
     }
 
 
