@@ -43,20 +43,34 @@ TARGET_FRAMES = 16          # I3D temporal window
 TARGET_SIZE   = (224, 224)  # I3D spatial resolution
 
 
+def _read_bgr_frames(path: str, max_frames: int) -> list:
+    """Read up to max_frames BGR frames, falling back to imageio on cv2 failure."""
+    cap = cv2.VideoCapture(path)
+    frames = []
+    while len(frames) < max_frames:
+        ok, f = cap.read()
+        if not ok:
+            break
+        frames.append(f)
+    cap.release()
+
+    if len(frames) == 0:
+        try:
+            import imageio
+            vid = imageio.v3.imread(path, plugin="pyav")  # (T, H, W, C) RGB uint8
+            frames = [cv2.cvtColor(f, cv2.COLOR_RGB2BGR) for f in vid[:max_frames]]
+        except Exception:
+            pass
+    return frames
+
+
 def load_video_tensor(path: str, n_frames: int = TARGET_FRAMES) -> torch.Tensor | None:
     """
     Read an MP4 and return a (C, T, H, W) float32 tensor in [-1, 1].
     Resizes to TARGET_SIZE and samples/pads to exactly n_frames.
     Returns None on read failure.
     """
-    cap = cv2.VideoCapture(path)
-    frames = []
-    while len(frames) < n_frames * 4:   # read extra, sample later
-        ok, f = cap.read()
-        if not ok:
-            break
-        frames.append(f)
-    cap.release()
+    frames = _read_bgr_frames(path, n_frames * 4)
     if len(frames) < 2:
         return None
 

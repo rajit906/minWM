@@ -62,7 +62,11 @@ def commanded_relative_poses(traj_str: str):
 # --------------------------------------------------------------------------- #
 
 def read_frames(video_path: str):
-    """Return list of BGR frames as uint8 arrays."""
+    """
+    Return list of BGR uint8 frames.
+    Primary: cv2.VideoCapture.  Fallback: imageio (handles yuv420p after
+    long runs where cv2's FFmpeg context can fail on GH200 aarch64).
+    """
     cap = cv2.VideoCapture(video_path)
     frames = []
     while True:
@@ -71,6 +75,16 @@ def read_frames(video_path: str):
             break
         frames.append(frame)
     cap.release()
+
+    if len(frames) == 0:
+        try:
+            import imageio
+            # imread returns (T, H, W, C) uint8 RGB
+            vid = imageio.v3.imread(video_path, plugin="pyav")
+            frames = [cv2.cvtColor(f, cv2.COLOR_RGB2BGR) for f in vid]
+        except Exception:
+            pass
+
     return frames
 
 
@@ -150,10 +164,16 @@ def _rot_err_deg(R_est, R_cmd):
 
 
 def _trans_dir_err_deg(t_est, t_cmd):
-    """Angle between two 3-vectors (scale-agnostic), in degrees."""
+    """
+    Angle between two 3-vectors (scale-agnostic), in degrees, range [0, 90].
+
+    OpenCV recoverPose returns t in camera-2's frame pointing at camera-1
+    (opposite sign vs our c2w convention).  We resolve the ambiguity by
+    taking abs(cos) — equivalent to min(angle, 180-angle).
+    """
     n_est = t_est / (np.linalg.norm(t_est) + 1e-9)
     n_cmd = t_cmd / (np.linalg.norm(t_cmd) + 1e-9)
-    cos_angle = float(np.clip(np.dot(n_est, n_cmd), -1.0, 1.0))
+    cos_angle = float(np.clip(abs(np.dot(n_est, n_cmd)), 0.0, 1.0))
     return float(np.degrees(np.arccos(cos_angle)))
 
 
