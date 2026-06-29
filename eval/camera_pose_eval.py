@@ -105,50 +105,73 @@ def _pixel_K(H: int, W: int) -> np.ndarray:
     ], dtype=np.float64)
 
 
-def estimate_relative_pose(frame_i, frame_j, K):
-    """
-    Estimate relative rotation R and translation direction t from two BGR frames.
-
-    Returns (R, t_unit) or (None, None) if estimation fails.
-    """
+def _track_features(frame_i, frame_j):
+    """Shi-Tomasi + Lucas-Kanade: returns (p1, p2) matched float64 points or (None, None)."""
     gray_i = cv2.cvtColor(frame_i, cv2.COLOR_BGR2GRAY)
     gray_j = cv2.cvtColor(frame_j, cv2.COLOR_BGR2GRAY)
-
-    # Shi-Tomasi feature detection
     pts_i = cv2.goodFeaturesToTrack(
         gray_i, maxCorners=500, qualityLevel=0.01, minDistance=7, blockSize=7
     )
     if pts_i is None or len(pts_i) < 8:
         return None, None
-
-    # Lucas-Kanade optical flow
     pts_j, status, _ = cv2.calcOpticalFlowPyrLK(
         gray_i, gray_j, pts_i, None,
         winSize=(21, 21), maxLevel=3,
-        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
     )
     if pts_j is None:
         return None, None
-
     good = status.ravel() == 1
     if good.sum() < 8:
         return None, None
+    return (pts_i[good].reshape(-1, 2).astype(np.float64),
+            pts_j[good].reshape(-1, 2).astype(np.float64))
 
-    p1 = pts_i[good].reshape(-1, 2).astype(np.float64)
-    p2 = pts_j[good].reshape(-1, 2).astype(np.float64)
 
-    # Essential Matrix
-    E, mask = cv2.findEssentialMat(
-        p1, p2, K,
-        method=cv2.RANSAC, prob=0.999, threshold=1.0
-    )
-    if E is None or mask is None or mask.sum() < 5:
+def estimate_relative_pose(frame_i, frame_j, K, has_translation: bool = True):
+    """
+    Estimate relative rotation R and translation direction t.
+
+    has_translation=False (pure-rotation trajectory like j*19):
+        Uses Homography + decomposeHomographyMat.  Essential Matrix is
+        degenerate when t=0 (E=[t]_x R = 0), so this branch avoids that.
+        Returns (R, None).
+
+    has_translation=True (d*19, w*19):
+        Uses Essential Matrix + recoverPose.
+        Returns (R, t_unit) where t_unit uses abs(dot) sign convention.
+
+    Returns (None, None) on failure.
+    """
+    p1, p2 = _track_features(frame_i, frame_j)
+    if p1 is None:
         return None, None
 
-    # Recover pose (t is unit vector — scale-agnostic)
-    _, R, t, _ = cv2.recoverPose(E, p1, p2, K, mask=mask)
-    t_unit = t.ravel() / (np.linalg.norm(t) + 1e-9)
-    return R, t_unit
+    if not has_translation:
+        # Rotation-only: solve via Homography (not degenerate for pure rotation)
+        H_mat, mask = cv2.findHomography(p1, p2, cv2.RANSAC, 3.0)
+        if H_mat is None or mask is None or mask.sum() < 6:
+            return None, None
+        # decomposeHomographyMat returns up to 4 solutions
+        n_sols, Rs, Ts, Ns = cv2.decomposeHomographyMat(H_mat, K)
+        if n_sols == 0:
+            return None, None
+        # Among solutions, pick the one with smallest rotation angle
+        # (the commanded rotation is small, ~3° per frame).
+        best_R = min(Rs, key=lambda r: abs(np.arccos(
+            np.clip((np.trace(r) - 1.0) / 2.0, -1.0, 1.0)
+        )))
+        return best_R, None
+    else:
+        # Translation present: Essential Matrix
+        E, mask = cv2.findEssentialMat(
+            p1, p2, K, method=cv2.RANSAC, prob=0.999, threshold=1.0
+        )
+        if E is None or mask is None or mask.sum() < 5:
+            return None, None
+        _, R, t, _ = cv2.recoverPose(E, p1, p2, K, mask=mask)
+        t_unit = t.ravel() / (np.linalg.norm(t) + 1e-9)
+        return R, t_unit
 
 
 # --------------------------------------------------------------------------- #
@@ -193,13 +216,19 @@ def eval_video(video_path: str, traj_str: str):
     R_cmds, t_cmds = commanded_relative_poses(traj_str)
     n_pairs = min(len(frames) - 1, len(R_cmds))
 
+    # Determine if the trajectory has any translation component
+    traj_has_translation = np.any(np.linalg.norm(t_cmds, axis=-1) > 1e-6)
+
     rot_errs, trans_errs = [], []
     for i in range(n_pairs):
-        R_est, t_est = estimate_relative_pose(frames[i], frames[i + 1], K)
+        R_est, t_est = estimate_relative_pose(
+            frames[i], frames[i + 1], K,
+            has_translation=traj_has_translation,
+        )
         if R_est is None:
             continue
         rot_errs.append(_rot_err_deg(R_est, R_cmds[i]))
-        if np.linalg.norm(t_cmds[i]) > 1e-6:   # skip static frames
+        if t_est is not None and np.linalg.norm(t_cmds[i]) > 1e-6:
             trans_errs.append(_trans_dir_err_deg(t_est, t_cmds[i]))
 
     if not rot_errs:
