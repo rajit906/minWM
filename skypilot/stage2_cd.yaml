@@ -1,0 +1,108 @@
+name: minwm-stage2-cd
+
+# Stage 2b: Causal Consistency Distillation (baseline or CF variant).
+#
+# Submit with:
+#   sky launch skypilot/stage2_cd.yaml \
+#     --env VARIANT=baseline_cd \
+#     --env RUN_REF=main
+#
+# VARIANT options:
+#   baseline_cd          — standard CD, no counterfactual forcing
+#   cf_lambda0           — CF architecture, lambda=0 (parity check)
+#   cf_lambda0.1         — CF with lambda=0.1
+#   cf_lambda1.0         — CF with lambda=1.0
+#   cf_lambda10.0        — CF with lambda=10.0
+#
+# Requires Stage 1 checkpoint at logs/stage1_ar/checkpoint_model_*/model.pt
+
+envs:
+  RUN_REF: main
+  VARIANT: baseline_cd
+  LAMBDA_CF: "1.0"    # only used when VARIANT starts with cf_
+
+resources:
+  infra: kubernetes/nebius-k8s-gpu
+  accelerators: H200:8
+  memory: 1400+
+  network_tier: best
+
+num_nodes: 1
+
+file_mounts:
+  ~/sky_workdir/my.env: ./.env
+
+workdir: .
+
+setup: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  # ── Conda env ───────────────────────────────────────────────────────────────
+  if ! conda env list | grep -q "^minwm "; then
+    conda create -n minwm python=3.10 -y
+  fi
+  conda run -n minwm pip install -r requirements.txt --quiet
+  conda run -n minwm pip install flash-attn --no-build-isolation --quiet
+
+  # ── Wan2.1 base weights ─────────────────────────────────────────────────────
+  CKPT_DIR=Wan21/wan_models/Wan2.1-T2V-1.3B
+  if [ ! -f "$CKPT_DIR/diffusion_pytorch_model.safetensors" ]; then
+    mkdir -p "$CKPT_DIR"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B \
+      --local-dir "$CKPT_DIR" \
+      --include "Wan2.1_VAE.pth" "models_t5_umt5-xxl-enc-bf16.pth" \
+                "google/umt5-xxl/*" "diffusion_pytorch_model.safetensors" "config.json"
+  fi
+
+  # ── Dataset ─────────────────────────────────────────────────────────────────
+  if [ ! -f "./dataset/preencode_input.json" ]; then
+    mkdir -p ./dataset
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM-data \
+      --repo-type dataset --local-dir ./dataset \
+      --include "preencode_input.json" "videos/**"
+  fi
+
+  if [ ! -d "./dataset/Wan21/Action2V/data" ]; then
+    conda run -n minwm bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
+  fi
+
+  # ── Patch configs ────────────────────────────────────────────────────────────
+  for cfg in Wan21/configs/causal_cd_camera.yaml Wan21/configs/causal_cf_camera.yaml; do
+    sed -i "s|wandb_key: .*|wandb_key: ${WANDB_API_KEY}|" "$cfg"
+    sed -i "s|wandb_entity: .*|wandb_entity: ${WANDB_ENTITY}|" "$cfg"
+    sed -i "s|WANDB_MODE=offline|WANDB_MODE=online|" \
+      Wan21/scripts/training/run_stage2_causal_cd_camera.sh \
+      Wan21/scripts/training/run_stage2_causal_cf_camera.sh 2>/dev/null || true
+    if ! grep -q "grad_accum_steps" "$cfg"; then
+      echo "grad_accum_steps: 2" >> "$cfg"
+    fi
+  done
+
+  sed -i "s|lambda_cf: .*|lambda_cf: ${LAMBDA_CF}|" Wan21/configs/causal_cf_camera.yaml
+
+  echo "=== Setup complete (VARIANT=${VARIANT}) ==="
+
+run: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export MASTER_ADDR=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
+  export MASTER_PORT=29602
+  export WORLD_SIZE=$SKYPILOT_NUM_NODES
+  export RANK=$SKYPILOT_NODE_RANK
+
+  echo "=== Stage 2b CD: VARIANT=${VARIANT} nodes=$SKYPILOT_NUM_NODES ==="
+
+  if [ "$VARIANT" = "baseline_cd" ]; then
+    conda run -n minwm bash Wan21/scripts/training/run_stage2_causal_cd_camera.sh
+  elif [[ "$VARIANT" == cf_* ]]; then
+    conda run -n minwm bash Wan21/scripts/training/run_stage2_causal_cf_camera.sh
+  else
+    echo "ERROR: unknown VARIANT=${VARIANT}"
+    exit 1
+  fi

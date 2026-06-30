@@ -1,0 +1,117 @@
+name: minwm-stage3-dmd
+
+# Stage 3: Distribution Matching Distillation.
+#
+# Submit with:
+#   sky launch skypilot/stage3_dmd.yaml \
+#     --env VARIANT=baseline_cd \
+#     --num-nodes 4
+#
+# VARIANT must match the Stage 2b logdir name (e.g. baseline_cd, cf_lambda10.0).
+# Expects generator checkpoint at: logs/${VARIANT}/checkpoint_model_000500/model.pt
+# Bidirectional checkpoint downloaded from MIN-Lab/minWM on HuggingFace.
+
+envs:
+  RUN_REF: main
+  VARIANT: baseline_cd
+
+resources:
+  infra: kubernetes/nebius-k8s-gpu
+  accelerators: H200:8
+  memory: 1400+
+  network_tier: best
+
+num_nodes: 4
+
+file_mounts:
+  ~/sky_workdir/my.env: ./.env
+
+workdir: .
+
+setup: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  # ── Conda env ───────────────────────────────────────────────────────────────
+  if ! conda env list | grep -q "^minwm "; then
+    conda create -n minwm python=3.10 -y
+  fi
+  conda run -n minwm pip install -r requirements.txt --quiet
+  conda run -n minwm pip install flash-attn --no-build-isolation --quiet
+
+  # ── Wan2.1 base weights ─────────────────────────────────────────────────────
+  CKPT_DIR=Wan21/wan_models/Wan2.1-T2V-1.3B
+  if [ ! -f "$CKPT_DIR/diffusion_pytorch_model.safetensors" ]; then
+    mkdir -p "$CKPT_DIR"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B \
+      --local-dir "$CKPT_DIR" \
+      --include "Wan2.1_VAE.pth" "models_t5_umt5-xxl-enc-bf16.pth" \
+                "google/umt5-xxl/*" "diffusion_pytorch_model.safetensors" "config.json"
+  fi
+
+  # ── Bidirectional checkpoint ─────────────────────────────────────────────────
+  BIDIR_CKPT=ckpts/Wan21/Action2V/bidirectional/model.pt
+  if [ ! -f "$BIDIR_CKPT" ]; then
+    mkdir -p "$(dirname $BIDIR_CKPT)"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM \
+      --local-dir ckpts \
+      --include "Wan21/Action2V/bidirectional/*"
+  fi
+
+  # ── Dataset ─────────────────────────────────────────────────────────────────
+  if [ ! -f "./dataset/preencode_input.json" ]; then
+    mkdir -p ./dataset
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM-data \
+      --repo-type dataset --local-dir ./dataset \
+      --include "preencode_input.json" "videos/**"
+  fi
+
+  if [ ! -d "./dataset/Wan21/Action2V/data" ]; then
+    conda run -n minwm bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
+  fi
+
+  # ── Patch config ──────────────────────────────────────────────────────────────
+  sed -i "s|wandb_key: .*|wandb_key: ${WANDB_API_KEY}|" Wan21/configs/causal_forcing_dmd_camera.yaml
+  sed -i "s|wandb_entity: .*|wandb_entity: ${WANDB_ENTITY}|" Wan21/configs/causal_forcing_dmd_camera.yaml
+
+  echo "=== Setup complete (VARIANT=${VARIANT}) ==="
+
+run: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export TOKENIZERS_PARALLELISM=false
+  export MASTER_ADDR=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
+  export MASTER_PORT=29616
+
+  GENERATOR_CKPT="logs/${VARIANT}/checkpoint_model_000500/model.pt"
+  BIDIR_CKPT="ckpts/Wan21/Action2V/bidirectional/model.pt"
+  LOGDIR="logs/stage3_dmd_${VARIANT}"
+  mkdir -p "$LOGDIR"
+
+  TMP_CONFIG="/tmp/stage3_dmd_${VARIANT}.yaml"
+  cp Wan21/configs/causal_forcing_dmd_camera.yaml "$TMP_CONFIG"
+  sed -i "s|generator_ckpt: .*|generator_ckpt: ${GENERATOR_CKPT}|" "$TMP_CONFIG"
+  sed -i "s|real_ckpt: .*|real_ckpt: ${BIDIR_CKPT}|" "$TMP_CONFIG"
+  sed -i "s|fake_ckpt: .*|fake_ckpt: ${BIDIR_CKPT}|" "$TMP_CONFIG"
+  if ! grep -q "^max_steps:" "$TMP_CONFIG"; then
+    printf '\nmax_steps: 1000\n' >> "$TMP_CONFIG"
+  fi
+
+  echo "=== Stage 3 DMD: VARIANT=${VARIANT} nodes=$SKYPILOT_NUM_NODES rank=$SKYPILOT_NODE_RANK ==="
+
+  conda run -n minwm torchrun \
+    --nproc_per_node=$SKYPILOT_NUM_GPUS_PER_NODE \
+    --nnodes=$SKYPILOT_NUM_NODES \
+    --node_rank=$SKYPILOT_NODE_RANK \
+    --master_addr=$MASTER_ADDR \
+    --master_port=$MASTER_PORT \
+    Wan21/wan_train.py \
+    --config_path "$TMP_CONFIG" \
+    --logdir "$LOGDIR" \
+    --no_visualize \
+    --sp_size 1

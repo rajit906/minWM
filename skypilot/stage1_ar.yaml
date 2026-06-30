@@ -1,0 +1,82 @@
+name: minwm-stage1-ar
+
+# Submit with:
+#   sky launch skypilot/stage1_ar.yaml \
+#     --env RUN_REF=main \
+#     [--num-nodes 2]
+#
+# Credentials come from .env (never hardcoded here).
+
+envs:
+  RUN_REF: main     # git branch / commit to train on
+  NNODES: 1         # override if launching multi-node
+
+resources:
+  infra: kubernetes/nebius-k8s-gpu
+  accelerators: H200:8
+  memory: 1400+
+  network_tier: best
+
+num_nodes: 1
+
+file_mounts:
+  ~/sky_workdir/my.env: ./.env
+
+workdir: .
+
+setup: |
+  set -e
+  cd ~/sky_workdir
+  . ~/sky_workdir/my.env
+
+  # ── Conda env ───────────────────────────────────────────────────────────────
+  if ! conda env list | grep -q "^minwm "; then
+    conda create -n minwm python=3.10 -y
+  fi
+  conda run -n minwm pip install -r requirements.txt --quiet
+  conda run -n minwm pip install flash-attn --no-build-isolation --quiet
+
+  # ── Wan2.1 base weights ─────────────────────────────────────────────────────
+  CKPT_DIR=Wan21/wan_models/Wan2.1-T2V-1.3B
+  if [ ! -f "$CKPT_DIR/diffusion_pytorch_model.safetensors" ]; then
+    mkdir -p "$CKPT_DIR"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B \
+      --local-dir "$CKPT_DIR" \
+      --include "Wan2.1_VAE.pth" "models_t5_umt5-xxl-enc-bf16.pth" \
+                "google/umt5-xxl/*" "diffusion_pytorch_model.safetensors" "config.json"
+  fi
+
+  # ── Dataset ─────────────────────────────────────────────────────────────────
+  if [ ! -f "./dataset/preencode_input.json" ]; then
+    mkdir -p ./dataset
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM-data \
+      --repo-type dataset --local-dir ./dataset \
+      --include "preencode_input.json" "videos/**"
+  fi
+
+  if [ ! -d "./dataset/Wan21/Action2V/data" ]; then
+    conda run -n minwm bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
+  fi
+
+  # ── Patch configs ────────────────────────────────────────────────────────────
+  sed -i "s|wandb_key: .*|wandb_key: ${WANDB_API_KEY}|" Wan21/configs/causal_ar_camera.yaml
+  sed -i "s|wandb_entity: .*|wandb_entity: ${WANDB_ENTITY}|" Wan21/configs/causal_ar_camera.yaml
+  sed -i "s|WANDB_MODE=offline|WANDB_MODE=online|" Wan21/scripts/training/run_stage1_ar_camera.sh
+
+  echo "=== Setup complete ==="
+
+run: |
+  set -e
+  cd ~/sky_workdir
+  . ~/sky_workdir/my.env
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export MASTER_ADDR=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
+  export MASTER_PORT=29601
+  export WORLD_SIZE=$SKYPILOT_NUM_NODES
+  export RANK=$SKYPILOT_NODE_RANK
+
+  echo "=== Stage 1 AR: nodes=$SKYPILOT_NUM_NODES rank=$SKYPILOT_NODE_RANK ==="
+  conda run -n minwm bash Wan21/scripts/training/run_stage1_ar_camera.sh

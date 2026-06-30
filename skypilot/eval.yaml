@@ -1,0 +1,144 @@
+name: minwm-eval
+
+# Inference + camera pose evaluation for a single variant.
+#
+# Submit with:
+#   sky launch skypilot/eval.yaml \
+#     --env VARIANT=baseline_cd \
+#     --env STAGE=stage3_dmd    # or stage2_cd
+#
+# STAGE selects which checkpoint to use:
+#   stage2_cd   → logs/${VARIANT}/checkpoint_model_000500/model.pt
+#                 config: causal_cd_camera.yaml or causal_cf_camera.yaml
+#   stage3_dmd  → logs/stage3_dmd_${VARIANT}/checkpoint_model_002800/model.pt
+#                 config: causal_forcing_dmd_camera.yaml
+#
+# Outputs:
+#   output/eval_${STAGE}_${VARIANT}/{wx19,dx19,jx19}/*.mp4  (84 videos)
+#   output/metrics/camera_pose_${STAGE}_${VARIANT}.json
+
+envs:
+  RUN_REF: main
+  VARIANT: baseline_cd
+  STAGE: stage3_dmd
+
+resources:
+  infra: kubernetes/nebius-k8s-gpu
+  accelerators: H200:4
+  memory: 600+
+  network_tier: best
+
+num_nodes: 1
+
+file_mounts:
+  ~/sky_workdir/my.env: ./.env
+
+workdir: .
+
+setup: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  if ! conda env list | grep -q "^minwm "; then
+    conda create -n minwm python=3.10 -y
+  fi
+  conda run -n minwm pip install -r requirements.txt --quiet
+  conda run -n minwm pip install flash-attn --no-build-isolation --quiet
+  conda run -n minwm pip install av imageio[pyav] --quiet
+
+  CKPT_DIR=Wan21/wan_models/Wan2.1-T2V-1.3B
+  if [ ! -f "$CKPT_DIR/diffusion_pytorch_model.safetensors" ]; then
+    mkdir -p "$CKPT_DIR"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B \
+      --local-dir "$CKPT_DIR" \
+      --include "Wan2.1_VAE.pth" "models_t5_umt5-xxl-enc-bf16.pth" \
+                "google/umt5-xxl/*" "diffusion_pytorch_model.safetensors" "config.json"
+  fi
+
+  echo "=== Eval setup complete ==="
+
+run: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+  export OMP_NUM_THREADS=1
+  export OPENBLAS_NUM_THREADS=1
+  export MKL_NUM_THREADS=1
+
+  # ── Select checkpoint and config based on STAGE ──────────────────────────────
+  if [ "$STAGE" = "stage3_dmd" ]; then
+    CKPT="logs/stage3_dmd_${VARIANT}/checkpoint_model_002800/model.pt"
+    CFG="Wan21/configs/causal_forcing_dmd_camera.yaml"
+    DIR_PREFIX="eval_stage3"
+  elif [ "$STAGE" = "stage2_cd" ]; then
+    CKPT="logs/${VARIANT}/checkpoint_model_000500/model.pt"
+    if [ "$VARIANT" = "baseline_cd" ]; then
+      CFG="Wan21/configs/causal_cd_camera.yaml"
+    else
+      CFG="Wan21/configs/causal_cf_camera.yaml"
+    fi
+    DIR_PREFIX="eval_stage2"
+  else
+    echo "ERROR: STAGE must be stage2_cd or stage3_dmd, got: ${STAGE}"
+    exit 1
+  fi
+
+  if [ ! -f "$CKPT" ]; then
+    echo "ERROR: checkpoint not found: $CKPT"
+    exit 1
+  fi
+
+  echo "=== Inference: VARIANT=${VARIANT} STAGE=${STAGE} ==="
+
+  # ── Run inference for each trajectory ────────────────────────────────────────
+  for TRAJ in wx19 dx19 jx19; do
+    OUTDIR="output/${DIR_PREFIX}_${VARIANT}/${TRAJ}"
+    mkdir -p "$OUTDIR"
+
+    case "$TRAJ" in
+      wx19) TRAJ_STR="w*19" ;;
+      dx19) TRAJ_STR="d*19" ;;
+      jx19) TRAJ_STR="j*19" ;;
+    esac
+
+    conda run -n minwm python Wan21/wan_inference.py \
+      --config_path "$CFG" \
+      --ckpt_path "$CKPT" \
+      --output_dir "$OUTDIR" \
+      --trajectory "$TRAJ_STR" \
+      --num_samples 28 \
+      --num_gpus "$SKYPILOT_NUM_GPUS_PER_NODE" \
+      --seed 42
+
+    echo "  Done: $TRAJ ($OUTDIR)"
+  done
+
+  # ── Camera pose evaluation ────────────────────────────────────────────────────
+  OUT_JSON="output/metrics/camera_pose_${STAGE}_${VARIANT}.json"
+  mkdir -p output/metrics
+
+  echo "=== Camera pose eval: ${VARIANT} ==="
+  conda run -n minwm python eval/camera_pose_eval.py \
+    --batch \
+    --single_variant "$VARIANT" \
+    --eval_root output \
+    --dir_prefix "$DIR_PREFIX" \
+    --output "$OUT_JSON"
+
+  echo "=== DONE: results at $OUT_JSON ==="
+  conda run -n minwm python -c "
+import json, sys
+data = json.load(open('$OUT_JSON'))
+v = '$VARIANT'
+print(f'\\n=== {v} ===')
+for traj, metrics in data.get(v, {}).items():
+    if metrics:
+        rot = metrics['rot_err_deg_mean']
+        tde = metrics.get('trans_dir_err_deg_mean')
+        n   = metrics['n_videos']
+        tde_str = f'{tde:.2f}°' if tde is not None else 'N/A'
+        print(f'  {traj}: RotErr={rot:.2f}°  TransDirErr={tde_str}  n={n}')
+"
