@@ -63,10 +63,30 @@ def commanded_relative_poses(traj_str: str):
 
 def read_frames(video_path: str):
     """
-    Return list of BGR uint8 frames.
-    Primary: cv2.VideoCapture.  Fallback: imageio (handles yuv420p after
-    long runs where cv2's FFmpeg context can fail on GH200 aarch64).
+    Return list of BGR uint8 frames using PyAV with thread_count=1.
+    Single-threaded decoding avoids EAGAIN thread exhaustion on login nodes.
     """
+    try:
+        import av
+        frames = []
+        container = av.open(video_path)
+        stream = container.streams.video[0]
+        stream.thread_count = 1
+        for frame in container.decode(stream):
+            arr = frame.to_ndarray(format="bgr24")
+            frames.append(arr)
+        container.close()
+        return frames
+    except Exception:
+        pass
+
+    try:
+        import imageio
+        vid = imageio.v3.imread(video_path, plugin="pyav")
+        return [cv2.cvtColor(f, cv2.COLOR_RGB2BGR) for f in vid]
+    except Exception:
+        pass
+
     cap = cv2.VideoCapture(video_path)
     frames = []
     while True:
@@ -75,16 +95,6 @@ def read_frames(video_path: str):
             break
         frames.append(frame)
     cap.release()
-
-    if len(frames) == 0:
-        try:
-            import imageio
-            # imread returns (T, H, W, C) uint8 RGB
-            vid = imageio.v3.imread(video_path, plugin="pyav")
-            frames = [cv2.cvtColor(f, cv2.COLOR_RGB2BGR) for f in vid]
-        except Exception:
-            pass
-
     return frames
 
 
@@ -227,9 +237,14 @@ def eval_video(video_path: str, traj_str: str):
         )
         if R_est is None:
             continue
-        rot_errs.append(_rot_err_deg(R_est, R_cmds[i]))
+        rot_err = _rot_err_deg(R_est, R_cmds[i])
+        if not np.isfinite(rot_err):
+            continue  # degenerate estimate (e.g. bad homography solution)
+        rot_errs.append(rot_err)
         if t_est is not None and np.linalg.norm(t_cmds[i]) > 1e-6:
-            trans_errs.append(_trans_dir_err_deg(t_est, t_cmds[i]))
+            trans_err = _trans_dir_err_deg(t_est, t_cmds[i])
+            if np.isfinite(trans_err):
+                trans_errs.append(trans_err)
 
     if not rot_errs:
         return None
@@ -261,7 +276,7 @@ def eval_variant_traj(video_dir: str, traj_str: str):
     for mp4 in mp4s:
         path = os.path.join(video_dir, mp4)
         result = eval_video(path, traj_str)
-        if result is None:
+        if result is None or not np.isfinite(result["rot_err_deg"]):
             continue
         all_rot.append(result["rot_err_deg"])
         if result["trans_dir_err_deg"] is not None:
@@ -297,16 +312,21 @@ def main():
                         help="Evaluate all variants × trajectories under output/eval_*/")
     parser.add_argument("--eval_root", type=str, default="output",
                         help="Root directory containing eval_*/ folders (batch mode)")
+    parser.add_argument("--single_variant", type=str, default=None,
+                        help="Evaluate only this variant (batch mode)")
+    parser.add_argument("--dir_prefix", type=str, default="eval",
+                        help="Directory prefix: dirs are named {dir_prefix}_{variant}/ (default: eval)")
     args = parser.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
     if args.batch:
+        variants_to_run = [args.single_variant] if args.single_variant else VARIANTS
         results = {}
-        for variant in VARIANTS:
+        for variant in variants_to_run:
             results[variant] = {}
             for slug, traj_str in TRAJECTORIES.items():
-                video_dir = os.path.join(args.eval_root, f"eval_{variant}", slug)
+                video_dir = os.path.join(args.eval_root, f"{args.dir_prefix}_{variant}", slug)
                 if not os.path.isdir(video_dir):
                     print(f"  SKIP {variant}/{slug} (not found)")
                     continue

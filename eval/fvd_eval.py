@@ -1,8 +1,8 @@
 """
 Fréchet Video Distance (FVD) evaluation using a pretrained I3D network.
 
-FVD computes the FID between I3D feature distributions of two video sets:
-  - reference set  (baseline_cd, or real training videos)
+FVD computes the Fréchet distance between I3D feature distributions of:
+  - reference set  (real dataset videos, or another model variant)
   - generated set  (the variant under evaluation)
 
 I3D checkpoint (TorchScript): download once with:
@@ -10,24 +10,34 @@ I3D checkpoint (TorchScript): download once with:
     https://www.dropbox.com/s/ge9e5ujwgetktms/i3d_torchscript.pt
 
 Usage:
-  # Compare one variant against baseline_cd
+  # FVD vs real dataset videos (correct usage for quality eval)
+  python eval/fvd_eval.py --batch \\
+      --ref_real_dir dataset/videos \\
+      --n_ref_samples 256 \\
+      --i3d_ckpt ckpts/i3d_torchscript.pt \\
+      --output output/metrics/fvd_vs_real.json \\
+      --eval_root output
+
+  # FVD for Stage 3 variants vs real
+  python eval/fvd_eval.py --batch \\
+      --ref_real_dir dataset/videos \\
+      --dir_prefix eval_stage3 \\
+      --i3d_ckpt ckpts/i3d_torchscript.pt \\
+      --output output/metrics/fvd_stage3_vs_real.json \\
+      --eval_root output
+
+  # Compare one variant against baseline_cd (inter-variant, gives ~0)
   python eval/fvd_eval.py \\
       --ref_dir   output/eval_baseline_cd \\
       --gen_dir   output/eval_cf_lambda1.0 \\
       --i3d_ckpt  ckpts/i3d_torchscript.pt \\
       --output    output/metrics/fvd_cf_lambda1.0_vs_baseline.json
-
-  # Batch: every variant vs baseline_cd
-  python eval/fvd_eval.py --batch \\
-      --ref_variant baseline_cd \\
-      --i3d_ckpt ckpts/i3d_torchscript.pt \\
-      --output output/metrics/fvd_all.json \\
-      --eval_root output
 """
 
 import argparse
 import json
 import os
+import random
 import sys
 
 import cv2
@@ -44,7 +54,32 @@ TARGET_SIZE   = (224, 224)  # I3D spatial resolution
 
 
 def _read_bgr_frames(path: str, max_frames: int) -> list:
-    """Read up to max_frames BGR frames, falling back to imageio on cv2 failure."""
+    """Read up to max_frames BGR frames using PyAV with thread_count=1.
+    Single-threaded decoding avoids EAGAIN thread exhaustion on login nodes.
+    """
+    try:
+        import av
+        frames = []
+        container = av.open(path)
+        stream = container.streams.video[0]
+        stream.thread_count = 1  # single-threaded to avoid login-node thread limits
+        for frame in container.decode(stream):
+            if len(frames) >= max_frames:
+                break
+            arr = frame.to_ndarray(format="bgr24")
+            frames.append(arr)
+        container.close()
+        return frames
+    except Exception:
+        pass
+
+    try:
+        import imageio
+        vid = imageio.v3.imread(path, plugin="pyav")
+        return [cv2.cvtColor(f, cv2.COLOR_RGB2BGR) for f in vid[:max_frames]]
+    except Exception:
+        pass
+
     cap = cv2.VideoCapture(path)
     frames = []
     while len(frames) < max_frames:
@@ -53,14 +88,6 @@ def _read_bgr_frames(path: str, max_frames: int) -> list:
             break
         frames.append(f)
     cap.release()
-
-    if len(frames) == 0:
-        try:
-            import imageio
-            vid = imageio.v3.imread(path, plugin="pyav")  # (T, H, W, C) RGB uint8
-            frames = [cv2.cvtColor(f, cv2.COLOR_RGB2BGR) for f in vid[:max_frames]]
-        except Exception:
-            pass
     return frames
 
 
@@ -89,16 +116,27 @@ def load_video_tensor(path: str, n_frames: int = TARGET_FRAMES) -> torch.Tensor 
     return video
 
 
-def load_dir_videos(video_dir: str, n_frames: int = TARGET_FRAMES):
-    """Load all MP4s in a directory (and sub-directories) as a list of tensors."""
-    tensors = []
+def load_dir_videos(video_dir: str, n_frames: int = TARGET_FRAMES,
+                    max_videos: int | None = None, seed: int = 42):
+    """
+    Load MP4s from a directory (and sub-directories) as a list of tensors.
+    If max_videos is set, randomly samples that many files before loading.
+    """
+    all_paths = []
     for root, _, files in os.walk(video_dir):
         for fname in sorted(files):
-            if not fname.endswith(".mp4"):
-                continue
-            t = load_video_tensor(os.path.join(root, fname), n_frames)
-            if t is not None:
-                tensors.append(t)
+            if fname.endswith(".mp4"):
+                all_paths.append(os.path.join(root, fname))
+
+    if max_videos is not None and len(all_paths) > max_videos:
+        rng = random.Random(seed)
+        all_paths = rng.sample(all_paths, max_videos)
+
+    tensors = []
+    for path in sorted(all_paths):
+        t = load_video_tensor(path, n_frames)
+        if t is not None:
+            tensors.append(t)
     return tensors
 
 
@@ -119,13 +157,17 @@ def extract_features(videos: list, model, device: torch.device,
     """
     Extract I3D features for a list of (C, T, H, W) tensors.
     Returns (N, D) float32 numpy array.
+
+    return_features=True is REQUIRED: the bare model(batch) call returns
+    softmax probabilities (mean = 1/400), which collapse the feature scale
+    and make Fréchet distances pure noise (real-vs-real self-distance came
+    out comparable to real-vs-generated). rescale/resize are False because
+    load_video_tensor already resizes to 224x224 and normalizes to [-1, 1].
     """
     feats = []
     for i in range(0, len(videos), batch_size):
         batch = torch.stack(videos[i: i + batch_size], dim=0).to(device)
-        # I3D expects (B, C, T, H, W); clip/normalize to [-1, 1] already done
-        out = model(batch)
-        # StyleGAN-V I3D torchscript returns a 400-d logit tensor
+        out = model(batch, rescale=False, resize=False, return_features=True)
         feats.append(out.cpu().float().numpy())
     return np.concatenate(feats, axis=0)
 
@@ -142,7 +184,7 @@ def _cov(x: np.ndarray) -> np.ndarray:
 
 
 def _sqrtm_psd(A: np.ndarray) -> np.ndarray:
-    """Matrix square root of a positive-semidefinite matrix via eigendecomposition."""
+    """Matrix square root of a symmetric PSD matrix via eigendecomposition."""
     vals, vecs = np.linalg.eigh(A)
     vals = np.maximum(vals, 0)
     return (vecs * np.sqrt(vals)) @ vecs.T
@@ -182,13 +224,13 @@ def frechet_distance(feats_ref: np.ndarray, feats_gen: np.ndarray,
     sigma_r, sigma_g = _cov(feats_ref), _cov(feats_gen)
 
     diff = mu_r - mu_g
-    sqrt_prod = _sqrtm_psd(sigma_r @ sigma_g)
+    # sigma_r @ sigma_g is not symmetric in general (product of two SPD matrices).
+    # Use the symmetric form: sqrtm(sigma_r^{1/2} @ sigma_g @ sigma_r^{1/2}).
+    sqrt_r = _sqrtm_psd(sigma_r)
+    M = sqrt_r @ sigma_g @ sqrt_r   # symmetric PSD
+    sqrt_M = _sqrtm_psd(M)
 
-    # Numerical stability: clamp tiny imaginary residuals
-    if np.iscomplexobj(sqrt_prod):
-        sqrt_prod = sqrt_prod.real
-
-    fvd = float(diff @ diff + np.trace(sigma_r + sigma_g - 2 * sqrt_prod))
+    fvd = float(diff @ diff + np.trace(sigma_r + sigma_g - 2 * sqrt_M))
     return fvd
 
 
@@ -199,11 +241,15 @@ def frechet_distance(feats_ref: np.ndarray, feats_gen: np.ndarray,
 VARIANTS = ["baseline_cd", "cf_lambda0", "cf_lambda0.1", "cf_lambda1.0", "cf_lambda10.0"]
 
 
-def eval_pair(ref_dir: str, gen_dir: str, i3d_ckpt: str, device: torch.device):
-    """Compute FVD between two video directories."""
-    print(f"  Loading ref videos from {ref_dir} ...")
-    ref_vids = load_dir_videos(ref_dir)
-    print(f"  Loading gen videos from {gen_dir} ...")
+def eval_pair(ref_dir: str, gen_dir: str, i3d_ckpt: str, device: torch.device,
+              n_ref_max: int | None = None, i3d_model=None):
+    """
+    Compute FVD between two video directories.
+    i3d_model: pre-loaded model (avoids reloading for each variant in batch mode).
+    """
+    print(f"  Loading ref  from {ref_dir} ...")
+    ref_vids = load_dir_videos(ref_dir, max_videos=n_ref_max)
+    print(f"  Loading gen  from {gen_dir} ...")
     gen_vids = load_dir_videos(gen_dir)
 
     if len(ref_vids) < 2 or len(gen_vids) < 2:
@@ -211,9 +257,10 @@ def eval_pair(ref_dir: str, gen_dir: str, i3d_ckpt: str, device: torch.device):
         return None
 
     print(f"  Loaded {len(ref_vids)} ref, {len(gen_vids)} gen. Extracting I3D features ...")
-    model = load_i3d(i3d_ckpt, device)
-    feats_ref = extract_features(ref_vids, model, device)
-    feats_gen = extract_features(gen_vids, model, device)
+    if i3d_model is None:
+        i3d_model = load_i3d(i3d_ckpt, device)
+    feats_ref = extract_features(ref_vids, i3d_model, device)
+    feats_gen = extract_features(gen_vids, i3d_model, device)
 
     k = min(len(ref_vids) - 1, len(gen_vids) - 1, feats_ref.shape[1], 64)
     fvd = frechet_distance(feats_ref, feats_gen, pca_components=64)
@@ -236,46 +283,86 @@ def main():
                         help="Reference video directory (single-pair mode)")
     parser.add_argument("--gen_dir", type=str, default=None,
                         help="Generated video directory (single-pair mode)")
+    parser.add_argument("--ref_real_dir", type=str, default=None,
+                        help="Real dataset videos root (e.g. dataset/videos). "
+                             "Each subdir must contain gen.mp4. "
+                             "Used instead of --ref_dir / --ref_variant in batch mode.")
+    parser.add_argument("--n_ref_samples", type=int, default=256,
+                        help="Number of real reference videos to sample (default 256)")
     parser.add_argument("--i3d_ckpt", type=str,
                         default="ckpts/i3d_torchscript.pt",
                         help="Path to TorchScript I3D checkpoint")
     parser.add_argument("--output", type=str, required=True,
                         help="Path to write JSON results")
     parser.add_argument("--batch", action="store_true",
-                        help="Evaluate all variants vs --ref_variant")
+                        help="Evaluate all variants")
     parser.add_argument("--ref_variant", type=str, default="baseline_cd",
-                        help="Reference variant for batch mode")
+                        help="Reference variant for inter-variant batch mode (ignored when --ref_real_dir set)")
     parser.add_argument("--eval_root", type=str, default="output",
                         help="Root directory containing eval_*/ folders (batch mode)")
+    parser.add_argument("--dir_prefix", type=str, default="eval",
+                        help="Directory prefix: dirs are named {dir_prefix}_{variant}/ (default: eval)")
+    parser.add_argument("--variants", type=str, default=None,
+                        help="Comma-separated variant list (batch mode); default: built-in VARIANTS")
     parser.add_argument("--device", type=str, default="cuda",
                         help="Device for I3D inference")
     args = parser.parse_args()
 
+    variants = [v.strip() for v in args.variants.split(",")] if args.variants else VARIANTS
+
     if not os.path.isfile(args.i3d_ckpt):
         print(f"ERROR: I3D checkpoint not found at {args.i3d_ckpt}")
-        print("Download it with:")
+        print("Download with:")
         print(f"  wget -O {args.i3d_ckpt} https://www.dropbox.com/s/ge9e5ujwgetktms/i3d_torchscript.pt")
         sys.exit(1)
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
+    # Load I3D once; reuse across variants
+    print("Loading I3D model ...")
+    i3d_model = load_i3d(args.i3d_ckpt, device)
+
     if args.batch:
-        ref_dir = os.path.join(args.eval_root, f"eval_{args.ref_variant}")
         results = {}
-        for variant in VARIANTS:
-            if variant == args.ref_variant:
-                continue
-            gen_dir = os.path.join(args.eval_root, f"eval_{variant}")
+
+        if args.ref_real_dir:
+            # FVD vs real data: ref = random sample from dataset/videos/*/gen.mp4
+            print(f"\nUsing real reference: {args.ref_real_dir} (n_samples={args.n_ref_samples})")
+            ref_dir = args.ref_real_dir
+            n_ref_max = args.n_ref_samples
+        else:
+            ref_dir = os.path.join(args.eval_root, f"{args.dir_prefix}_{args.ref_variant}")
+            n_ref_max = None
+
+        # Pre-extract reference features once so we don't reload for every variant
+        print(f"Loading reference videos ...")
+        ref_vids = load_dir_videos(ref_dir, max_videos=n_ref_max)
+        print(f"Loaded {len(ref_vids)} reference videos. Extracting features ...")
+        feats_ref = extract_features(ref_vids, i3d_model, device)
+
+        for variant in variants:
+            gen_dir = os.path.join(args.eval_root, f"{args.dir_prefix}_{variant}")
             if not os.path.isdir(gen_dir):
-                print(f"  SKIP {variant} (eval dir not found)")
+                print(f"  SKIP {variant} (dir not found: {gen_dir})")
                 continue
-            print(f"\n=== {variant} vs {args.ref_variant} ===")
-            results[variant] = eval_pair(ref_dir, gen_dir, args.i3d_ckpt, device)
+            print(f"\n=== {variant} ===")
+            gen_vids = load_dir_videos(gen_dir)
+            if len(gen_vids) < 2:
+                print(f"  SKIP {variant} (no videos found)")
+                continue
+            print(f"  Loaded {len(gen_vids)} generated videos. Extracting features ...")
+            feats_gen = extract_features(gen_vids, i3d_model, device)
+            k = min(len(ref_vids) - 1, len(gen_vids) - 1, feats_ref.shape[1], 64)
+            fvd = frechet_distance(feats_ref, feats_gen, pca_components=64)
+            print(f"  FVD = {fvd:.2f}  (ref_n={len(ref_vids)}, gen_n={len(gen_vids)}, pca_k={k})")
+            results[variant] = {"fvd": fvd, "n_ref": len(ref_vids),
+                                "n_gen": len(gen_vids), "pca_k": k}
     else:
         if not args.ref_dir or not args.gen_dir:
             parser.error("--ref_dir and --gen_dir required without --batch")
-        results = eval_pair(args.ref_dir, args.gen_dir, args.i3d_ckpt, device)
+        results = eval_pair(args.ref_dir, args.gen_dir, args.i3d_ckpt, device,
+                            i3d_model=i3d_model)
 
     with open(args.output, "w") as f:
         json.dump(results, f, indent=2)
