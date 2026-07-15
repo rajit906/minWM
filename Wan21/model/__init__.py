@@ -9,6 +9,8 @@ from .camera_diffusion import CameraCausalDiffusion
 from .camera_bidirectional_diffusion import CameraBidirectionalDiffusion
 from .camera_ode_regression import CameraODERegression
 from .camera_naive_consistency import CameraNaiveConsistency
+from .camera_cf_consistency import CameraCFConsistency
+from .camera_acfg_consistency import CameraACFGConsistency
 from .camera_dmd import CameraDMD
 
 __all__ = [
@@ -21,5 +23,7 @@ __all__ = [
     "CameraBidirectionalDiffusion",
     "CameraODERegression",
     "CameraNaiveConsistency",
+    "CameraCFConsistency",
+    "CameraACFGConsistency",
     "CameraDMD",
 ]

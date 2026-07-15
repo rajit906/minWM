@@ -9,6 +9,8 @@ from wan_trainer import (
     ScoreDistillationTrainer, ConsistencyDistillationTrainer,
     CameraDiffusionTrainer, CameraBidirectionalDiffusionTrainer,
     CameraODETrainer, CameraConsistencyDistillationTrainer,
+    CameraCFConsistencyDistillationTrainer,
+    CameraACFGConsistencyDistillationTrainer,
     CameraScoreDistillationTrainer
 )
 
@@ -44,7 +46,7 @@ def main():
     # Check effective batch size >= 16
     total_gpus = int(os.environ.get("WORLD_SIZE", 1))
     dp = total_gpus // config.sp_size
-    ga = getattr(config, "grad_accum_steps", 1)
+    ga = getattr(config, "grad_accum_steps", getattr(config, "grad_accum", 1))
     bsz = dp * ga
     if int(os.environ.get("RANK", 0)) == 0:
         print(f"[BSZ Check] gpus={total_gpus}, dp={dp}, effective_bsz={bsz}")
@@ -72,6 +74,10 @@ def main():
         trainer = CameraODETrainer(config)
     elif config.trainer == "camera_consistency_distillation":
         trainer = CameraConsistencyDistillationTrainer(config)
+    elif config.trainer == "camera_cf_consistency_distillation":
+        trainer = CameraCFConsistencyDistillationTrainer(config)
+    elif config.trainer == "camera_acfg_consistency_distillation":
+        trainer = CameraACFGConsistencyDistillationTrainer(config)
     elif config.trainer == "camera_score_distillation":
         trainer = CameraScoreDistillationTrainer(config)
     else:

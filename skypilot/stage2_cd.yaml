@@ -2,10 +2,9 @@ name: minwm-stage2-cd
 
 # Stage 2b: Causal Consistency Distillation (baseline or CF variant).
 #
-# Submit with:
-#   sky launch skypilot/stage2_cd.yaml \
-#     --env VARIANT=baseline_cd \
-#     --env RUN_REF=main
+# Submit from the `skypilot` branch (workdir: . syncs your local checkout):
+#   sky launch -c minwm skypilot/stage2_cd.yaml \
+#     --env VARIANT=baseline_cd
 #
 # VARIANT options:
 #   baseline_cd          — standard CD, no counterfactual forcing
@@ -13,13 +12,15 @@ name: minwm-stage2-cd
 #   cf_lambda0.1         — CF with lambda=0.1
 #   cf_lambda1.0         — CF with lambda=1.0
 #   cf_lambda10.0        — CF with lambda=10.0
+#   acfg_w<X>            — action-CFG distillation with action_guidance_scale=X
+#                          (e.g. acfg_w2.0; X parsed from the variant name)
 #
 # Requires Stage 1 checkpoint at logs/stage1_ar/checkpoint_model_*/model.pt
 
 envs:
-  RUN_REF: main
   VARIANT: baseline_cd
   LAMBDA_CF: "1.0"    # only used when VARIANT starts with cf_
+  SMOKE: "0"          # 1 → max_steps=5 for a quick end-to-end smoke test
 
 resources:
   infra: kubernetes/nebius-k8s-gpu
@@ -68,16 +69,19 @@ setup: |
     conda run -n minwm bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
   fi
 
+  # ── Stage 1 AR checkpoint (generator init for Stage 2b) ─────────────────────
+  AR_CKPT=ckpts/Wan21/Action2V/ar_diffusion_tf/model.pt
+  if [ ! -f "$AR_CKPT" ]; then
+    mkdir -p "$(dirname $AR_CKPT)"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM \
+      --local-dir ckpts \
+      --include "Wan21/Action2V/ar_diffusion_tf/*"
+  fi
+
   # ── Patch configs ────────────────────────────────────────────────────────────
-  for cfg in Wan21/configs/causal_cd_camera.yaml Wan21/configs/causal_cf_camera.yaml; do
+  for cfg in Wan21/configs/causal_cd_camera.yaml Wan21/configs/causal_cf_camera.yaml Wan21/configs/causal_acfg_camera.yaml; do
     sed -i "s|wandb_key: .*|wandb_key: ${WANDB_API_KEY}|" "$cfg"
     sed -i "s|wandb_entity: .*|wandb_entity: ${WANDB_ENTITY}|" "$cfg"
-    sed -i "s|WANDB_MODE=offline|WANDB_MODE=online|" \
-      Wan21/scripts/training/run_stage2_causal_cd_camera.sh \
-      Wan21/scripts/training/run_stage2_causal_cf_camera.sh 2>/dev/null || true
-    if ! grep -q "grad_accum_steps" "$cfg"; then
-      echo "grad_accum_steps: 2" >> "$cfg"
-    fi
   done
 
   sed -i "s|lambda_cf: .*|lambda_cf: ${LAMBDA_CF}|" Wan21/configs/causal_cf_camera.yaml
@@ -91,18 +95,44 @@ run: |
 
   export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export TOKENIZERS_PARALLELISM=false
+  export WANDB_MODE=online
   export MASTER_ADDR=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
   export MASTER_PORT=29602
-  export WORLD_SIZE=$SKYPILOT_NUM_NODES
-  export RANK=$SKYPILOT_NODE_RANK
-
-  echo "=== Stage 2b CD: VARIANT=${VARIANT} nodes=$SKYPILOT_NUM_NODES ==="
 
   if [ "$VARIANT" = "baseline_cd" ]; then
-    conda run -n minwm bash Wan21/scripts/training/run_stage2_causal_cd_camera.sh
+    CFG=Wan21/configs/causal_cd_camera.yaml
   elif [[ "$VARIANT" == cf_* ]]; then
-    conda run -n minwm bash Wan21/scripts/training/run_stage2_causal_cf_camera.sh
+    CFG=Wan21/configs/causal_cf_camera.yaml
+  elif [[ "$VARIANT" == acfg_w* ]]; then
+    CFG=Wan21/configs/causal_acfg_camera.yaml
+    W="${VARIANT#acfg_w}"
+    sed -i "s|^action_guidance_scale: .*|action_guidance_scale: ${W}|" "$CFG"
+    echo "=== action_guidance_scale=${W} ==="
   else
     echo "ERROR: unknown VARIANT=${VARIANT}"
     exit 1
   fi
+
+  # wan_train.py asserts effective_bsz = total_gpus/sp_size * grad_accum >= 16
+  TOTAL_GPUS=$((SKYPILOT_NUM_NODES * SKYPILOT_NUM_GPUS_PER_NODE))
+  GA=$(( (16 + TOTAL_GPUS - 1) / TOTAL_GPUS ))
+  sed -i "s|^grad_accum: .*|grad_accum: ${GA}|" "$CFG"
+
+  if [ "$SMOKE" = "1" ]; then
+    sed -i "s|^max_steps: .*|max_steps: 5|" "$CFG"
+    echo "=== SMOKE mode: max_steps=5 ==="
+  fi
+
+  echo "=== Stage 2b CD: VARIANT=${VARIANT} nodes=$SKYPILOT_NUM_NODES rank=$SKYPILOT_NODE_RANK grad_accum=$GA ==="
+
+  conda run -n minwm torchrun \
+    --nproc_per_node=$SKYPILOT_NUM_GPUS_PER_NODE \
+    --nnodes=$SKYPILOT_NUM_NODES \
+    --node_rank=$SKYPILOT_NODE_RANK \
+    --master_addr=$MASTER_ADDR \
+    --master_port=$MASTER_PORT \
+    Wan21/wan_train.py \
+    --config_path "$CFG" \
+    --logdir "logs/${VARIANT}" \
+    --sp_size 1
