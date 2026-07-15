@@ -1,0 +1,238 @@
+name: minwm-compare-acfg
+
+# Side-by-side Stage 2b comparison on ONE 8xH200 node:
+#   GPUs 0-3: baseline_cd   (causal_cd_camera.yaml)
+#   GPUs 4-7: acfg_w2.0     (causal_acfg_camera.yaml, action_guidance_scale=2.0)
+# Both run to MAX_STEPS (default 3000), grad_accum=4 => effective batch 16,
+# matching the Isambard recipe. Then the eval pipeline runs on the same node:
+# inference (128 prompts x 3 trajectories, both models in parallel on the same
+# GPU split) at steps 000500 and MAX_STEPS, camera pose eval, and FVD vs real.
+#
+# Launch:
+#   cd ~/Downloads/minWM-sky && sky launch -c minwm-cmp skypilot/compare_acfg.yaml -d -y
+#
+# Results land in ~/sky_workdir/output/metrics/ on the cluster:
+#   camera_pose_cmp_{baseline_cd,acfg_w2.0}_{000500,003000}.json
+#   fvd_cmp_vs_real.json
+
+envs:
+  MAX_STEPS: "3000"
+  ACTION_W: "2.0"
+
+resources:
+  infra: kubernetes/nebius-k8s-gpu
+  accelerators: H200:8
+  memory: 1400+
+  network_tier: best
+
+num_nodes: 1
+
+file_mounts:
+  ~/sky_workdir/my.env: ./.env
+
+workdir: .
+
+setup: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  # ── Conda env ───────────────────────────────────────────────────────────────
+  if ! conda env list | grep -q "^minwm "; then
+    conda create -n minwm python=3.10 -y
+  fi
+  conda run -n minwm pip install -r requirements.txt --quiet
+  conda run -n minwm pip install av "imageio[pyav]" --quiet
+
+  # ── flash-attn: k8s image has no nvcc; install it via conda first ───────────
+  if ! conda run -n minwm python -c "import flash_attn" 2>/dev/null; then
+    if ! conda run -n minwm which nvcc >/dev/null 2>&1; then
+      conda install -n minwm -c "nvidia/label/cuda-12.8.0" cuda-nvcc cuda-cudart-dev -y
+    fi
+    CUDA_HOME=$(conda run -n minwm python -c "import sys,os;print(os.path.dirname(os.path.dirname(sys.executable)))") \
+      MAX_JOBS=16 conda run -n minwm pip install flash-attn --no-build-isolation
+  fi
+
+  # ── Wan2.1 base weights ─────────────────────────────────────────────────────
+  CKPT_DIR=Wan21/wan_models/Wan2.1-T2V-1.3B
+  if [ ! -f "$CKPT_DIR/diffusion_pytorch_model.safetensors" ]; then
+    mkdir -p "$CKPT_DIR"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download Wan-AI/Wan2.1-T2V-1.3B \
+      --local-dir "$CKPT_DIR" \
+      --include "Wan2.1_VAE.pth" "models_t5_umt5-xxl-enc-bf16.pth" \
+                "google/umt5-xxl/*" "diffusion_pytorch_model.safetensors" "config.json"
+  fi
+
+  # ── Stage 1 AR checkpoint (generator init) ──────────────────────────────────
+  AR_CKPT=ckpts/Wan21/Action2V/ar_diffusion_tf/model.pt
+  if [ ! -f "$AR_CKPT" ]; then
+    mkdir -p "$(dirname $AR_CKPT)"
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM \
+      --local-dir ckpts \
+      --include "Wan21/Action2V/ar_diffusion_tf/*"
+  fi
+
+  # ── I3D checkpoint for FVD ───────────────────────────────────────────────────
+  if [ ! -f "ckpts/i3d_torchscript.pt" ]; then
+    wget -q -O ckpts/i3d_torchscript.pt \
+      "https://www.dropbox.com/s/ge9e5ujwgetktms/i3d_torchscript.pt?dl=1"
+  fi
+
+  # ── Dataset + LMDB ───────────────────────────────────────────────────────────
+  if [ ! -f "./dataset/preencode_input.json" ]; then
+    mkdir -p ./dataset
+    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM-data \
+      --repo-type dataset --local-dir ./dataset \
+      --include "preencode_input.json" "videos/**"
+  fi
+  if [ ! -d "./dataset/Wan21/Action2V/data" ]; then
+    conda run -n minwm bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
+  fi
+
+  # ── Eval prompt set (same seed/dedup as Isambard eval_128.txt) ──────────────
+  if [ ! -f "Wan21/prompts/eval_128.txt" ]; then
+    conda run -n minwm python3 - <<'PYEOF'
+  import json, random
+  d = json.load(open('dataset/preencode_input.json'))
+  random.seed(42)
+  seen, out = set(), []
+  idxs = list(range(len(d))); random.shuffle(idxs)
+  for i in idxs:
+      cap = d[i]['caption'].strip()
+      if cap[:60] in seen or len(cap) < 50: continue
+      seen.add(cap[:60]); out.append(cap)
+      if len(out) >= 128: break
+  with open('Wan21/prompts/eval_128.txt', 'w') as f:
+      for c in out: f.write(c.replace(chr(10), ' ') + chr(10))
+  print(f'wrote {len(out)} prompts')
+  PYEOF
+  fi
+
+  # ── Patch configs: wandb + steps + grad_accum ────────────────────────────────
+  set_key() {  # set_key <file> <key> <value>: replace or append
+    if grep -q "^$2:" "$1"; then sed -i "s|^$2: .*|$2: $3|" "$1"; else printf '\n%s: %s\n' "$2" "$3" >> "$1"; fi
+  }
+  for cfg in Wan21/configs/causal_cd_camera.yaml Wan21/configs/causal_acfg_camera.yaml; do
+    sed -i "s|wandb_key: .*|wandb_key: ${WANDB_API_KEY}|" "$cfg"
+    sed -i "s|wandb_entity: .*|wandb_entity: ${WANDB_ENTITY}|" "$cfg"
+    set_key "$cfg" max_steps "${MAX_STEPS}"
+    set_key "$cfg" grad_accum 4
+    # Checkpoint every 500 steps (30 ckpts x 5.6GB x 2 runs would blow the disk)
+    set_key "$cfg" log_iters 500
+  done
+  sed -i "s|^action_guidance_scale: .*|action_guidance_scale: ${ACTION_W}|" Wan21/configs/causal_acfg_camera.yaml
+
+  echo "=== Setup complete ==="
+
+run: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export TOKENIZERS_PARALLELISM=false
+  export WANDB_MODE=online
+  mkdir -p logs output/metrics
+
+  # ── Phase 1: both trainings in parallel on split GPUs ───────────────────────
+  echo "=== Training: baseline (GPU 0-3) + acfg_w${ACTION_W} (GPU 4-7), ${MAX_STEPS} steps ==="
+
+  CUDA_VISIBLE_DEVICES=0,1,2,3 conda run -n minwm torchrun \
+    --nproc_per_node=4 --nnodes=1 --node_rank=0 \
+    --master_addr=127.0.0.1 --master_port=29601 \
+    Wan21/wan_train.py \
+    --config_path Wan21/configs/causal_cd_camera.yaml \
+    --logdir logs/baseline_cd \
+    --sp_size 1 > logs/train_baseline.log 2>&1 &
+  BASE_PID=$!
+
+  CUDA_VISIBLE_DEVICES=4,5,6,7 conda run -n minwm torchrun \
+    --nproc_per_node=4 --nnodes=1 --node_rank=0 \
+    --master_addr=127.0.0.1 --master_port=29611 \
+    Wan21/wan_train.py \
+    --config_path Wan21/configs/causal_acfg_camera.yaml \
+    --logdir logs/acfg_w2.0 \
+    --sp_size 1 > logs/train_acfg.log 2>&1 &
+  ACFG_PID=$!
+
+  BASE_RC=0; ACFG_RC=0
+  wait $BASE_PID || BASE_RC=$?
+  wait $ACFG_PID || ACFG_RC=$?
+  echo "training exit codes: baseline=$BASE_RC acfg=$ACFG_RC"
+  # Continue to eval even if one run died — evaluate whatever checkpoints exist.
+
+  # ── Phase 2: inference + eval at 000500 and final step ─────────────────────
+  FINAL=$(printf '%06d' ${MAX_STEPS})
+  for STEP in 000500 ${FINAL}; do
+    for MODEL in baseline_cd acfg_w2.0; do
+      CKPT="logs/${MODEL}/checkpoint_model_${STEP}/model.pt"
+      if [ ! -f "$CKPT" ]; then echo "SKIP ${MODEL}@${STEP} (no checkpoint)"; continue; fi
+      if [ "$MODEL" = "baseline_cd" ]; then GPUS=0,1,2,3; PORT=29602; else GPUS=4,5,6,7; PORT=29612; fi
+      (
+        for TRAJ in "w*19" "d*19" "j*19"; do
+          SLUG="${TRAJ//\*/x}"
+          OUTDIR="output/cmp_${MODEL}_${STEP}/${SLUG}"
+          mkdir -p "$OUTDIR"
+          CUDA_VISIBLE_DEVICES=$GPUS conda run -n minwm torchrun \
+            --nproc_per_node=4 --nnodes=1 --node_rank=0 \
+            --master_addr=127.0.0.1 --master_port=$PORT \
+            Wan21/wan_inference.py \
+            --config_path Wan21/configs/causal_cd_camera.yaml \
+            --checkpoint_path "$CKPT" \
+            --data_path Wan21/prompts/eval_128.txt \
+            --output_folder "$OUTDIR" \
+            --num_output_frames 20 \
+            --trajectory "$TRAJ" \
+            --sp_size 1
+        done
+      ) > "logs/infer_${MODEL}_${STEP}.log" 2>&1 &
+    done
+    wait
+    echo "=== inference done for step ${STEP} ==="
+  done
+
+  # ── Phase 3: camera pose + FVD ───────────────────────────────────────────────
+  export OMP_NUM_THREADS=1
+  VARIANTS=""
+  for STEP in 000500 ${FINAL}; do
+    for MODEL in baseline_cd acfg_w2.0; do
+      [ -d "output/cmp_${MODEL}_${STEP}" ] || continue
+      conda run -n minwm python eval/camera_pose_eval.py \
+        --batch --single_variant "${MODEL}_${STEP}" \
+        --eval_root output --dir_prefix cmp \
+        --output "output/metrics/camera_pose_cmp_${MODEL}_${STEP}.json"
+      VARIANTS="${VARIANTS}${VARIANTS:+,}${MODEL}_${STEP}"
+    done
+  done
+
+  conda run -n minwm python eval/fvd_eval.py \
+    --batch --ref_real_dir dataset/videos --n_ref_samples 512 \
+    --dir_prefix cmp --eval_root output \
+    --variants "$VARIANTS" \
+    --i3d_ckpt ckpts/i3d_torchscript.pt --device cuda \
+    --output output/metrics/fvd_cmp_vs_real.json
+
+  # ── Summary ──────────────────────────────────────────────────────────────────
+  conda run -n minwm python3 - <<'PYEOF'
+  import json, glob
+  print()
+  print('=== COMPARISON SUMMARY (RotErr deg, lower=better) ===')
+  for f in sorted(glob.glob('output/metrics/camera_pose_cmp_*.json')):
+      d = json.load(open(f))
+      for variant, trajs in d.items():
+          rots = [m['rot_err_deg_mean'] for m in trajs.values() if m]
+          avg = sum(rots)/len(rots) if rots else float('nan')
+          cells = '  '.join(f"{t}={m['rot_err_deg_mean']:.2f}" for t, m in trajs.items() if m)
+          print(f"{variant:28s} {cells}  avg={avg:.2f}")
+  try:
+      fvd = json.load(open('output/metrics/fvd_cmp_vs_real.json'))
+      print()
+      print('=== FVD vs real (lower=better) ===')
+      for v, r in fvd.items():
+          print(f"{v:28s} {r['fvd']:.1f}")
+  except Exception as e:
+      print('FVD summary unavailable:', e)
+  PYEOF
+
+  echo "=== ALL DONE ==="
