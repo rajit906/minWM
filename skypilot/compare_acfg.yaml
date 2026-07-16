@@ -79,11 +79,19 @@ setup: |
   fi
 
   # ── Dataset + LMDB ───────────────────────────────────────────────────────────
+  # HF hub throws transient 502s; retry with resume (downloads are incremental).
   if [ ! -f "./dataset/preencode_input.json" ]; then
     mkdir -p ./dataset
-    HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM-data \
-      --repo-type dataset --local-dir ./dataset \
-      --include "preencode_input.json" "videos/**"
+    for attempt in 1 2 3 4 5; do
+      if HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM-data \
+          --repo-type dataset --local-dir ./dataset \
+          --include "preencode_input.json" "videos/**"; then
+        break
+      fi
+      echo "dataset download attempt $attempt failed; retrying in 60s..."
+      sleep 60
+      [ "$attempt" = "5" ] && { echo "dataset download failed after 5 attempts"; exit 1; }
+    done
   fi
   if [ ! -d "./dataset/Wan21/Action2V/data" ]; then
     conda run -n minwm bash Wan21/scripts/data_preprocessing/run_build_worldplaygen_lmdb.sh
