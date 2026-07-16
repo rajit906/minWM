@@ -1,0 +1,187 @@
+name: minwm-compare-dmd
+
+# Stage 3 DMD on top of the compare_acfg 3000-step Stage 2b checkpoints,
+# run on the SAME cluster (minwm-cmp) so logs/ carries over:
+#   GPUs 0-3: DMD from logs/baseline_cd/checkpoint_model_003000
+#   GPUs 4-7: DMD from logs/acfg_w2.0/checkpoint_model_003000
+# Then the same eval pipeline (inference 128 prompts x 3 trajectories,
+# camera pose, FVD) on the final DMD students.
+#
+# Launch on the existing cluster (reuses env + data + Stage 2b logs):
+#   cd ~/Downloads/minWM-sky && sky launch -c minwm-cmp skypilot/compare_dmd.yaml -d -y
+#
+# Results: ~/sky_workdir/output/metrics/camera_pose_dmd_*.json, fvd_dmd_vs_real.json
+
+envs:
+  DMD_STEPS: "1000"
+  STAGE2_STEP: "003000"
+
+resources:
+  infra: kubernetes/nebius-k8s-gpu
+  accelerators: H200:8
+  memory: 1400+
+  network_tier: best
+
+num_nodes: 1
+
+file_mounts:
+  ~/sky_workdir/my.env: ./.env
+
+workdir: .
+
+setup: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  # Env, base weights, dataset, LMDB already present from compare_acfg setup.
+  # Only new dependency: the bidirectional teacher for DMD score models.
+  BIDIR_CKPT=ckpts/Wan21/Action2V/bidirectional/model.pt
+  if [ ! -f "$BIDIR_CKPT" ]; then
+    mkdir -p "$(dirname $BIDIR_CKPT)"
+    for attempt in 1 2 3 4 5; do
+      if HF_TOKEN=$HF_TOKEN conda run -n minwm huggingface-cli download MIN-Lab/minWM \
+          --local-dir ckpts --include "Wan21/Action2V/bidirectional/*"; then
+        break
+      fi
+      echo "bidir download attempt $attempt failed; retrying in 60s..."
+      sleep 60
+      [ "$attempt" = "5" ] && exit 1
+    done
+  fi
+
+  sed -i "s|wandb_key: .*|wandb_key: ${WANDB_API_KEY}|" Wan21/configs/causal_forcing_dmd_camera.yaml
+  sed -i "s|wandb_entity: .*|wandb_entity: ${WANDB_ENTITY}|" Wan21/configs/causal_forcing_dmd_camera.yaml
+
+  echo "=== Setup complete ==="
+
+run: |
+  set -e
+  cd ~/sky_workdir
+  set -a && source ~/sky_workdir/my.env && set +a
+
+  export PYTHONPATH="$PWD/Wan21:$PWD/shared:$PYTHONPATH"
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  export TOKENIZERS_PARALLELISM=false
+  export WANDB_MODE=online
+  mkdir -p logs output/metrics
+
+  BIDIR_CKPT="ckpts/Wan21/Action2V/bidirectional/model.pt"
+
+  # Per-variant DMD config from the shared template
+  make_cfg() {  # make_cfg <variant> -> writes /tmp/dmd_<variant>.yaml
+    local V=$1 CFG=/tmp/dmd_$1.yaml
+    cp Wan21/configs/causal_forcing_dmd_camera.yaml "$CFG"
+    sed -i "s|generator_ckpt: .*|generator_ckpt: logs/${V}/checkpoint_model_${STAGE2_STEP}/model.pt|" "$CFG"
+    sed -i "s|real_ckpt: .*|real_ckpt: ${BIDIR_CKPT}|" "$CFG"
+    sed -i "s|fake_ckpt: .*|fake_ckpt: ${BIDIR_CKPT}|" "$CFG"
+    if grep -q "^max_steps:" "$CFG"; then sed -i "s|^max_steps: .*|max_steps: ${DMD_STEPS}|" "$CFG"; else printf '\nmax_steps: %s\n' "${DMD_STEPS}" >> "$CFG"; fi
+    if grep -q "^grad_accum:" "$CFG"; then sed -i "s|^grad_accum: .*|grad_accum: 4|" "$CFG"; else printf 'grad_accum: 4\n' >> "$CFG"; fi
+    if grep -q "^log_iters:" "$CFG"; then sed -i "s|^log_iters: .*|log_iters: 500|" "$CFG"; else printf 'log_iters: 500\n' >> "$CFG"; fi
+  }
+
+  for V in baseline_cd acfg_w2.0; do
+    if [ ! -f "logs/${V}/checkpoint_model_${STAGE2_STEP}/model.pt" ]; then
+      echo "FATAL: missing Stage 2b checkpoint logs/${V}/checkpoint_model_${STAGE2_STEP}/model.pt"
+      exit 1
+    fi
+    make_cfg "$V"
+  done
+
+  echo "=== Stage 3 DMD: baseline (GPU 0-3) + acfg (GPU 4-7), ${DMD_STEPS} steps ==="
+
+  CUDA_VISIBLE_DEVICES=0,1,2,3 conda run -n minwm torchrun \
+    --nproc_per_node=4 --nnodes=1 --node_rank=0 \
+    --master_addr=127.0.0.1 --master_port=29621 \
+    Wan21/wan_train.py \
+    --config_path /tmp/dmd_baseline_cd.yaml \
+    --logdir logs/dmd_baseline_cd \
+    --no_visualize --sp_size 1 > logs/train_dmd_baseline.log 2>&1 &
+  BASE_PID=$!
+
+  CUDA_VISIBLE_DEVICES=4,5,6,7 conda run -n minwm torchrun \
+    --nproc_per_node=4 --nnodes=1 --node_rank=0 \
+    --master_addr=127.0.0.1 --master_port=29631 \
+    Wan21/wan_train.py \
+    --config_path /tmp/dmd_acfg_w2.0.yaml \
+    --logdir logs/dmd_acfg_w2.0 \
+    --no_visualize --sp_size 1 > logs/train_dmd_acfg.log 2>&1 &
+  ACFG_PID=$!
+
+  BASE_RC=0; ACFG_RC=0
+  wait $BASE_PID || BASE_RC=$?
+  wait $ACFG_PID || ACFG_RC=$?
+  echo "DMD exit codes: baseline=$BASE_RC acfg=$ACFG_RC"
+
+  # ── Eval final DMD students ───────────────────────────────────────────────
+  FINAL=$(printf '%06d' ${DMD_STEPS})
+  for MODEL in dmd_baseline_cd dmd_acfg_w2.0; do
+    CKPT="logs/${MODEL}/checkpoint_model_${FINAL}/model.pt"
+    if [ ! -f "$CKPT" ]; then echo "SKIP ${MODEL} (no checkpoint)"; continue; fi
+    if [ "$MODEL" = "dmd_baseline_cd" ]; then GPUS=0,1,2,3; PORT=29622; else GPUS=4,5,6,7; PORT=29632; fi
+    (
+      for TRAJ in "w*19" "d*19" "j*19"; do
+        SLUG="${TRAJ//\*/x}"
+        OUTDIR="output/cmp_${MODEL}_${FINAL}/${SLUG}"
+        mkdir -p "$OUTDIR"
+        CUDA_VISIBLE_DEVICES=$GPUS conda run -n minwm torchrun \
+          --nproc_per_node=4 --nnodes=1 --node_rank=0 \
+          --master_addr=127.0.0.1 --master_port=$PORT \
+          Wan21/wan_inference.py \
+          --config_path Wan21/configs/causal_cd_camera.yaml \
+          --checkpoint_path "$CKPT" \
+          --data_path Wan21/prompts/eval_128.txt \
+          --output_folder "$OUTDIR" \
+          --num_output_frames 20 \
+          --trajectory "$TRAJ" \
+          --sp_size 1
+      done
+    ) > "logs/infer_${MODEL}.log" 2>&1 &
+  done
+  wait
+  echo "=== DMD inference done ==="
+
+  export OMP_NUM_THREADS=1
+  VARIANTS=""
+  for MODEL in dmd_baseline_cd dmd_acfg_w2.0; do
+    [ -d "output/cmp_${MODEL}_${FINAL}" ] || continue
+    conda run -n minwm python eval/camera_pose_eval.py \
+      --batch --single_variant "${MODEL}_${FINAL}" \
+      --eval_root output --dir_prefix cmp \
+      --output "output/metrics/camera_pose_${MODEL}_${FINAL}.json"
+    VARIANTS="${VARIANTS}${VARIANTS:+,}${MODEL}_${FINAL}"
+  done
+
+  if [ -n "$VARIANTS" ]; then
+    conda run -n minwm python eval/fvd_eval.py \
+      --batch --ref_real_dir dataset/videos --n_ref_samples 512 \
+      --dir_prefix cmp --eval_root output \
+      --variants "$VARIANTS" \
+      --i3d_ckpt ckpts/i3d_torchscript.pt --device cuda \
+      --output output/metrics/fvd_dmd_vs_real.json
+  else
+    echo "No variants evaluated — skipping FVD"
+  fi
+
+  conda run -n minwm python3 - <<'PYEOF'
+  import json, glob
+  print()
+  print('=== STAGE 3 DMD COMPARISON (RotErr deg, lower=better) ===')
+  for f in sorted(glob.glob('output/metrics/camera_pose_dmd_*.json')):
+      d = json.load(open(f))
+      for variant, trajs in d.items():
+          rots = [m['rot_err_deg_mean'] for m in trajs.values() if m]
+          avg = sum(rots)/len(rots) if rots else float('nan')
+          cells = '  '.join(f"{t}={m['rot_err_deg_mean']:.2f}" for t, m in trajs.items() if m)
+          print(f"{variant:32s} {cells}  avg={avg:.2f}")
+  try:
+      fvd = json.load(open('output/metrics/fvd_dmd_vs_real.json'))
+      print()
+      print('=== FVD vs real (lower=better) ===')
+      for v, r in fvd.items():
+          print(f"{v:32s} {r['fvd']:.1f}")
+  except Exception as e:
+      print('FVD summary unavailable:', e)
+  PYEOF
+
+  echo "=== ALL DONE ==="
