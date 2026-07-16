@@ -37,6 +37,9 @@ setup: |
   cd ~/sky_workdir
   set -a && source ~/sky_workdir/my.env && set +a
 
+  # ── System libs for OpenCV (k8s image lacks libGL) ──────────────────────────
+  sudo apt-get update -qq && sudo apt-get install -y -qq libgl1 libglib2.0-0 || true
+
   # ── Conda env ───────────────────────────────────────────────────────────────
   if ! conda env list | grep -q "^minwm "; then
     conda create -n minwm python=3.10 -y
@@ -214,12 +217,16 @@ run: |
     done
   done
 
-  conda run -n minwm python eval/fvd_eval.py \
-    --batch --ref_real_dir dataset/videos --n_ref_samples 512 \
-    --dir_prefix cmp --eval_root output \
-    --variants "$VARIANTS" \
-    --i3d_ckpt ckpts/i3d_torchscript.pt --device cuda \
-    --output output/metrics/fvd_cmp_vs_real.json
+  if [ -n "$VARIANTS" ]; then
+    conda run -n minwm python eval/fvd_eval.py \
+      --batch --ref_real_dir dataset/videos --n_ref_samples 512 \
+      --dir_prefix cmp --eval_root output \
+      --variants "$VARIANTS" \
+      --i3d_ckpt ckpts/i3d_torchscript.pt --device cuda \
+      --output output/metrics/fvd_cmp_vs_real.json
+  else
+    echo "No variants evaluated — skipping FVD"
+  fi
 
   # ── Summary ──────────────────────────────────────────────────────────────────
   conda run -n minwm python3 - <<'PYEOF'
